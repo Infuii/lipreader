@@ -1,0 +1,5 @@
+torch>=2.1
+torchvision>=0.16
+pandas>=2.0
+matplotlib>=3.7
+pillow>=10.0

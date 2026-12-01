@@ -1,0 +1,11 @@
+# dataset (15 GB) - everyone downloads their own copy, see README step 1
+data/EGCLLC/
+data/*.tar
+data/cache/
+# generated check images, checkpoints, logs
+checks/
+weights/
+runs/
+*.pt
+__pycache__/
+.ipynb_checkpoints/
