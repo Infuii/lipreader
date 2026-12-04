@@ -1,16 +1,22 @@
 ### SETUP ###
+import argparse
 import copy
+import json
 import random
+import sys
+import time
+from pathlib import Path
 
-from PIL.Image import module
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")  
 import matplotlib.pyplot as plt
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Subset, TensorDataset
-from torchvision import datasets, transforms
+from torch.utils.data import DataLoader, Subset
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  
 from src.lipdata import CachedWordClips, collate_pad, time_mask
 
 SEED = 42
@@ -28,34 +34,8 @@ else:
     DEVICE = torch.device("cpu")
 
 NUM_WORDS = 51
+CACHE = "data/cache/64x128_gray"
 
-
-### DATA ###
-
-generator = torch.Generator().manual_seed(torch.seed)
-
-pin_memory = torch.cuda.is_available()
-
-cache = "data/cache/64x128_gray"
-train_dataset = CachedWordClips(cache, "train", flip=True)   # normalized with stats.json
-val_dataset = CachedWordClips(cache, "val")
-train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True, num_workers=2,
-                    collate_fn=collate_pad, persistent_workers=True)
-val_loader = DataLoader(val_dataset, batch_size=32, shuffle=False, num_workers=2,
-                    collate_fn=collate_pad, persistent_workers=True)
-
-# train_loader = DataLoader(
-#     train_dataset, batch_size=batch_size, shuffle=True,
-#     num_workers=num_workers, pin_memory=pin_memory
-# )
-# val_loader = DataLoader(
-#     val_dataset, batch_size=batch_size, shuffle=False,
-#     num_workers=num_workers, pin_memory=pin_memory
-# )
-# test_loader = DataLoader(
-#     test_set, batch_size=batch_size, shuffle=False,
-#     num_workers=num_workers, pin_memory=pin_memory
-# )
 
 # AG: conv
 class ConvBNReLU(nn.Module):
@@ -68,12 +48,12 @@ class ConvBNReLU(nn.Module):
         padding=1,
         negative_slope=0.01,
     ):
-        """Construct a bias-free convolution followed by BatchNorm and ReLU.
+        """Construct a bias-free 3D convolution followed by BatchNorm and LeakyReLU.
 
         Args:
             in_channels: Number of input feature channels.
             out_channels: Number of output feature channels.
-            kernel_size: Convolution kernel size; defaults to 3.
+            kernel_size: Convolution kernel size (time, height, width); defaults to 3.
             stride: Convolution stride; defaults to 1.
             padding: Convolution padding; defaults to 1.
             negative_slope: Negative slope for LeakyReLU; defaults to 0.01.
@@ -84,55 +64,60 @@ class ConvBNReLU(nn.Module):
         self.relu = nn.LeakyReLU(inplace=True, negative_slope=negative_slope)
 
     def forward(self, x):
-        """Apply convolution, BatchNorm, and ReLU in that order.
+        """Apply convolution, BatchNorm, and LeakyReLU in that order.
 
         Args:
-            x: Input tensor X of shape (B, in_channels, H, W).
+            x: Input tensor of shape (B, in_channels, T, H, W).
 
         Returns:
-            Tensor of shape (B, out_channels, H_out, W_out), with spatial sizes
-            determined by the convolution kernel, stride, and padding.
+            Tensor of shape (B, out_channels, T, H, W) for the default stride/padding.
         """
         x = self.conv(x)
         x = self.bn(x)
         x = self.relu(x)
         return x
 
+
 class LipCNN(nn.Module):
-    def __init__(self):
-        """Build the prescribed three-stage CNN with two residual blocks per stage.
+    def __init__(self, in_channels=1):  # changed: the cache is grayscale, so 1 input channel
+        """Baseline: three 3D conv blocks (8, 16, 32 channels), then global average
+        pooling over space and over the real (unpadded) frames, then a linear layer.
 
         Args:
-            num_classes: Number of output logits per image; defaults to the 10 CIFAR-10 classes.
-
-        Notes:
-            Use stage widths 8, 16, 32, downsample at the start of stages 2 and 3,
-            then apply global average pooling and a linear classifier.
+            in_channels: 1 for the grayscale cache, 3 for an --rgb cache.
         """
         super().__init__()
-        
-        self.layer1 = ConvBNReLU(3, 8, kernel_size=3, stride=1, padding=1)
+
+        self.layer1 = ConvBNReLU(in_channels, 8, kernel_size=3, stride=1, padding=1)
         self.layer2 = ConvBNReLU(8, 16, kernel_size=3, stride=1, padding=1)
         self.layer3 = ConvBNReLU(16, 32, kernel_size=3, stride=1, padding=1)
-        self.pool = nn.AdaptiveAvgPool3d((1, 1)) #maybe add the two other pooling layers later
+        # maybe add the two other pooling layers later (e.g. nn.MaxPool3d((1, 2, 2))
+        # after layer1 and layer2: shapes stay valid, and training gets ~9x cheaper)
+        self.pool1 = nn.MaxPool3d((1, 2, 2))
+        self.pool2 = nn.MaxPool3d((1, 2, 2))
         self.fc = nn.Linear(32, NUM_WORDS)
 
-    def forward(self, x):
-        """Map a minibatch of RGB images to raw class logits.
+    def forward(self, x, lengths):
+        """Map a batch of word clips to raw class logits.
 
         Args:
-            x: Input image tensor of shape (B, 3, 32, 32).
+            x: Clips of shape (B, C, T, 64, 128), zero-padded in time.
+            lengths: (B,) number of real frames in each clip.
 
         Returns:
-            Logits of shape (B, num_classes), without softmax, suitable for cross-entropy.
+            Logits of shape (B, 51), without softmax, suitable for cross-entropy.
         """
-        x = self.layer1(x)
-        x = self.layer2(x)
+        x = self.pool1(self.layer1(x))
+        x = self.pool2(self.layer2(x))
         x = self.layer3(x)
-        x = self.pool(x)
-        x = torch.flatten(x, 1)
+        # changed: AdaptiveAvgPool3d also averaged the padding frames. Average over
+        # height and width, then over the real frames only.
+        x = x.mean(dim=(3, 4))                                   # (B, 32, T)
+        m = time_mask(lengths, x.shape[-1])                      # (B, T): 1 = real frame
+        x = (x * m[:, None]).sum(-1) / lengths[:, None]          # (B, 32)
         x = self.fc(x)
         return x
+
 
 def initialize_weights(module):
     """Initialize supported layer weights and biases in place.
@@ -158,60 +143,50 @@ def initialize_weights(module):
             nn.init.zeros_(module.bias)
 
 
-def train_one_epoch(model, loader, criterion, optimizer, device):
+def train_one_epoch(model, loader, criterion, optimizer, device, log_every=200):
     """Train for one epoch and aggregate metrics over all examples.
-
-    Args:
-        model: Classification model producing raw logits of shape (B, K).
-        loader: Nonempty iterable of (images, labels) minibatches.
-        criterion: Mean-reduced classification loss, normally nn.CrossEntropyLoss().
-        optimizer: Optimizer used to clear gradients and update model parameters.
-        device: Device on which to run the model and minibatches.
 
     Returns:
         Tuple (average_loss, accuracy), weighted by example count across the
         entire loader. Accuracy is a fraction in [0, 1].
-
-    Notes:
-        Set training mode and update parameters in place.
     """
-    
     model.train()
     total_loss = 0.0
     total_correct = 0
     total_examples = 0
-    for images, labels, lengths, index in loader:
-      images = images.to(device, non_blocking=True)
-      labels = labels.to(device, non_blocking=True)
-      optimizer.zero_grad()
-      logits = model(images)
-      loss = criterion(logits, labels)
-      loss.backward()
-      optimizer.step()
+    start = time.time()
+    for step, (images, labels, lengths, index) in enumerate(loader, 1):
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        lengths = lengths.to(device, non_blocking=True)  
+        optimizer.zero_grad()
+        logits = model(images, lengths)
+        loss = criterion(logits, labels)
+        loss.backward()
+        optimizer.step()
 
-      batch_size = labels.size(0)
-      total_loss += loss.item() * batch_size
-      total_correct += (logits.argmax(dim=1) == labels).sum().item()
-      total_examples += batch_size
+        batch_size = labels.size(0)
+        total_loss += loss.item() * batch_size
+        total_correct += (logits.argmax(dim=1) == labels).sum().item()
+        total_examples += batch_size
+
+        if step % log_every == 0:  # changed: progress + time left in this epoch
+            per_step = (time.time() - start) / step
+            left = (len(loader) - step) * per_step / 60
+            print(f"    batch {step}/{len(loader)}  loss {total_loss / total_examples:.3f}  "
+                  f"acc {total_correct / total_examples:.3f}  ~{left:.1f} min left in epoch",
+                  flush=True)
 
     return total_loss / total_examples, total_correct / total_examples
+
 
 @torch.no_grad()
 def evaluate(model, loader, criterion, device):
     """Evaluate classification loss and accuracy without gradient updates.
 
-    Args:
-        model: Classification model producing raw logits of shape (B, K).
-        loader: Nonempty iterable of (images, labels) minibatches.
-        criterion: Mean-reduced classification loss, normally nn.CrossEntropyLoss().
-        device: Device on which to run the model and minibatches.
-
     Returns:
         Tuple (average_loss, accuracy), weighted by example count across the
         entire loader. Accuracy is a fraction in [0, 1].
-
-    Notes:
-        Set evaluation mode so BatchNorm uses saved running statistics.
     """
     model.eval()
     total_loss = 0.0
@@ -220,8 +195,9 @@ def evaluate(model, loader, criterion, device):
     for images, labels, lengths, index in loader:
         images = images.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
+        lengths = lengths.to(device, non_blocking=True) 
 
-        logits = model(images)
+        logits = model(images, lengths)
         loss = criterion(logits, labels)
 
         batch_size = labels.size(0)
@@ -231,87 +207,71 @@ def evaluate(model, loader, criterion, device):
 
     return total_loss / total_examples, total_correct / total_examples
 
+
 # AG: fit
 def fit_model(
     model,
     train_loader,
     val_loader,
-    lr=0.1,
-    weight_decay=5e-4,
+    lr=1e-3,
+    weight_decay=0.01,
     epochs=50,
     device=DEVICE,
     verbose=True,
+    run_dir=None,
 ):
-    """Train with Nesterov SGD and restore the best validation-accuracy checkpoint.
-
-    Args:
-        model: CNN to move to device and train in place.
-        train_loader: Training minibatches with augmentation and shuffling.
-        val_loader: Validation minibatches used for checkpoint selection.
-        lr: Initial learning rate alpha; defaults to 0.1.
-        weight_decay: SGD L2 penalty coefficient; defaults to 5e-4.
-        epochs: Training epochs and CosineAnnealingLR T_max; defaults to 50.
-        device: Execution device; defaults to DEVICE.
-        verbose: Whether to print epoch metrics; defaults to True.
+    """Train with AdamW and a cosine learning-rate schedule; keep the best
+    validation-accuracy checkpoint. Never uses the test set.
 
     Returns:
-        History dictionary with train_loss, val_loss, train_acc, val_acc, and
-        lr lists. Accuracies are fractions; lr is recorded before each scheduler
-        step. The supplied model is restored to its best validation checkpoint.
-
-    Notes:
-        Use cross-entropy, SGD momentum=0.9 with nesterov=True and weight_decay,
-        and a cosine learning-rate schedule. Do not use test data for selection.
+        History dictionary with train_loss, val_loss, train_acc, val_acc, lr and
+        epoch_min lists. The model is restored to its best validation checkpoint,
+        which is also saved to run_dir/best.pt.
     """
     model = model.to(device)
-    criterion = nn.CrossEntropyLoss() #params, lr=0.001, betas=(0.9, 0.999), eps=1e-08, weight_decay=0.01, amsgrad=False, *, maximize=False, foreach=None, capturable=False, differentiable=False, fused=None
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=weight_decay)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay) 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
     history = {
         "train_loss": [], "val_loss": [],
-        "train_acc": [], "val_acc": [], "lr": []
+        "train_acc": [], "val_acc": [], "lr": [], "epoch_min": []
     }
     best_val_acc = -float("inf")
     best_state = copy.deepcopy(model.state_dict())
     for epoch in range(1, epochs + 1):
-      train_loss, train_acc = train_one_epoch(
+        t0 = time.time()
+        train_loss, train_acc = train_one_epoch(
             model, train_loader, criterion, optimizer, device
         )
-      val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device)
 
-      current_lr = optimizer.param_groups[0]["lr"]
-      history["train_loss"].append(float(train_loss))
-      history["val_loss"].append(float(val_loss))
-      history["train_acc"].append(float(train_acc))
-      history["val_acc"].append(float(val_acc))
-      history["lr"].append(float(current_lr))
+        current_lr = optimizer.param_groups[0]["lr"]
+        history["train_loss"].append(float(train_loss))
+        history["val_loss"].append(float(val_loss))
+        history["train_acc"].append(float(train_acc))
+        history["val_acc"].append(float(val_acc))
+        history["lr"].append(float(current_lr))
+        history["epoch_min"].append((time.time() - t0) / 60)
 
-      if val_acc > best_val_acc:
+        if val_acc > best_val_acc:
             best_val_acc = val_acc
             best_state = copy.deepcopy(model.state_dict())
+            if run_dir is not None:  # changed: save the best weights as we go
+                torch.save(best_state, run_dir / "best.pt")
+        if run_dir is not None:      # changed: save history every epoch
+            (run_dir / "history.json").write_text(json.dumps(history, indent=2))
+        if verbose:                  # changed: verbose now prints
+            print(f"epoch {epoch}/{epochs}  train loss {train_loss:.3f} acc {train_acc:.3f}  |  "
+                  f"val loss {val_loss:.3f} acc {val_acc:.3f}  |  lr {current_lr:.2e}  |  "
+                  f"{history['epoch_min'][-1]:.1f} min", flush=True)
 
-      scheduler.step()
+        scheduler.step()
 
     model.load_state_dict(best_state)
     return history
 
-FINAL_EPOCHS = 2
 
-final_model = LipCNN()
-final_model.apply(initialize_weights)
-
-final_history = fit_model(
-    final_model,
-    train_loader,
-    val_loader,
-    lr=0.001,
-    weight_decay=0.01,
-    epochs=FINAL_EPOCHS,
-    device=DEVICE,
-    verbose=True,
-)
-
-def plot_history(history):
+def plot_history(history, run_dir):
     epochs = np.arange(1, len(history["train_loss"]) + 1)
 
     plt.figure(figsize=(8, 4))
@@ -322,7 +282,8 @@ def plot_history(history):
     plt.title("Training and Validation Loss")
     plt.legend()
     plt.grid(alpha=0.2)
-    plt.show()
+    plt.savefig(run_dir / "loss.png", dpi=120, bbox_inches="tight")  # changed: save, don't show
+    plt.close()
 
     plt.figure(figsize=(8, 4))
     plt.plot(epochs, history["train_acc"], marker="o", label="Train")
@@ -332,7 +293,8 @@ def plot_history(history):
     plt.title("Training and Validation Accuracy")
     plt.legend()
     plt.grid(alpha=0.2)
-    plt.show()
+    plt.savefig(run_dir / "accuracy.png", dpi=120, bbox_inches="tight")
+    plt.close()
 
     plt.figure(figsize=(8, 4))
     plt.plot(epochs, history["lr"], marker="o")
@@ -340,6 +302,60 @@ def plot_history(history):
     plt.ylabel("Learning Rate")
     plt.title("Learning-Rate Schedule")
     plt.grid(alpha=0.2)
-    plt.show()
+    plt.savefig(run_dir / "lr.png", dpi=120, bbox_inches="tight")
+    plt.close()
 
-plot_history(final_history)
+
+def main():  # changed: everything that runs is inside main(), see the bottom of the file
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--run-name", default="baseline")
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--limit", type=int, default=None,
+                    help="use only this many train/val clips (quick test)")
+    args = ap.parse_args()
+
+    run_dir = Path("runs") / args.run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "args.json").write_text(json.dumps(vars(args), indent=2))
+
+    ### DATA ###
+    generator = torch.Generator().manual_seed(SEED)  
+    pin_memory = torch.cuda.is_available()
+
+    train_dataset = CachedWordClips(CACHE, "train", flip=True)   # normalized with stats.json
+    val_dataset = CachedWordClips(CACHE, "val")
+    if args.limit:
+        train_dataset = Subset(train_dataset, range(min(args.limit, len(train_dataset))))
+        val_dataset = Subset(val_dataset, range(min(args.limit, len(val_dataset))))
+    common = dict(batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate_pad,
+                  pin_memory=pin_memory, persistent_workers=args.workers > 0)
+    train_loader = DataLoader(train_dataset, shuffle=True, generator=generator, **common)
+    val_loader = DataLoader(val_dataset, shuffle=False, **common)
+    print(f"device {DEVICE} | {len(train_dataset):,} train clips, {len(val_dataset):,} val clips "
+          f"| {len(train_loader):,} batches per epoch | saving to {run_dir}", flush=True)
+
+    final_model = LipCNN(in_channels=1)
+    final_model.apply(initialize_weights)
+
+    final_history = fit_model(
+        final_model,
+        train_loader,
+        val_loader,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        epochs=args.epochs,
+        device=DEVICE,
+        verbose=True,
+        run_dir=run_dir,
+    )
+    plot_history(final_history, run_dir)
+    print(f"best val accuracy {max(final_history['val_acc']):.3f}; "
+          f"weights, history and plots are in {run_dir}")
+
+
+if __name__ == "__main__": 
+    main()
