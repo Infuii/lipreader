@@ -78,23 +78,40 @@ class ConvBNReLU(nn.Module):
         return x
 
 
+POOL_TYPES = {
+    # name: which conv layers get a 1x2x2 pool after them, and the pool kind
+    "none": ((), None),            # baseline: no pooling between convs
+    "max1": ((1,), "max"),         # max pool after layer1
+    "max2": ((1, 2), "max"),       # max pool after layer1 and layer2
+    "avg2": ((1, 2), "avg"),       # average pool after layer1 and layer2
+    "max3": ((1, 2, 3), "max"),    # max pool after all three layers
+}
+
+
 class LipCNN(nn.Module):
-    def __init__(self, in_channels=1):  # changed: the cache is grayscale, so 1 input channel
-        """Baseline: three 3D conv blocks (8, 16, 32 channels), then global average
-        pooling over space and over the real (unpadded) frames, then a linear layer.
+    def __init__(self, in_channels=1, pool="max2", dropout=0.0):
+        """Three 3D conv blocks (8, 16, 32 channels) with optional 1x2x2 spatial
+        pooling after them, then global average pooling over space and over the
+        real (unpadded) frames, optional dropout, and a linear layer.
 
         Args:
             in_channels: 1 for the grayscale cache, 3 for an --rgb cache.
+            pool: one of POOL_TYPES ("none", "max1", "max2", "avg2", "max3").
+            dropout: dropout probability before the final linear layer (0 = off).
         """
         super().__init__()
 
         self.layer1 = ConvBNReLU(in_channels, 8, kernel_size=3, stride=1, padding=1)
         self.layer2 = ConvBNReLU(8, 16, kernel_size=3, stride=1, padding=1)
         self.layer3 = ConvBNReLU(16, 32, kernel_size=3, stride=1, padding=1)
-        # maybe add the two other pooling layers later (e.g. nn.MaxPool3d((1, 2, 2))
-        # after layer1 and layer2: shapes stay valid, and training gets ~9x cheaper)
-        self.pool1 = nn.MaxPool3d((1, 2, 2))
-        self.pool2 = nn.MaxPool3d((1, 2, 2))
+
+        after, kind = POOL_TYPES[pool]
+        Pool = nn.MaxPool3d if kind == "max" else nn.AvgPool3d
+        # nn.Identity() does nothing, so layers without pooling pass straight through
+        self.pool1 = Pool((1, 2, 2)) if 1 in after else nn.Identity()
+        self.pool2 = Pool((1, 2, 2)) if 2 in after else nn.Identity()
+        self.pool3 = Pool((1, 2, 2)) if 3 in after else nn.Identity()
+        self.dropout = nn.Dropout(dropout)
         self.fc = nn.Linear(32, NUM_WORDS)
 
     def forward(self, x, lengths):
@@ -109,12 +126,12 @@ class LipCNN(nn.Module):
         """
         x = self.pool1(self.layer1(x))
         x = self.pool2(self.layer2(x))
-        x = self.layer3(x)
-        # changed: AdaptiveAvgPool3d also averaged the padding frames. Average over
-        # height and width, then over the real frames only.
+        x = self.pool3(self.layer3(x))
+        # Average over height and width, then over the real frames only.
         x = x.mean(dim=(3, 4))                                   # (B, 32, T)
         m = time_mask(lengths, x.shape[-1])                      # (B, T): 1 = real frame
         x = (x * m[:, None]).sum(-1) / lengths[:, None]          # (B, 32)
+        x = self.dropout(x)
         x = self.fc(x)
         return x
 
@@ -310,10 +327,14 @@ def main():  # changed: everything that runs is inside main(), see the bottom of
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--run-name", default="baseline")
-    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--pool", default="max2", choices=list(POOL_TYPES),
+                    help="where to put 1x2x2 pooling (none = the original baseline)")
+    ap.add_argument("--dropout", type=float, default=0.0,
+                    help="dropout before the final linear layer, e.g. 0.3")
     ap.add_argument("--limit", type=int, default=None,
                     help="use only this many train/val clips (quick test)")
     args = ap.parse_args()
@@ -338,7 +359,7 @@ def main():  # changed: everything that runs is inside main(), see the bottom of
     print(f"device {DEVICE} | {len(train_dataset):,} train clips, {len(val_dataset):,} val clips "
           f"| {len(train_loader):,} batches per epoch | saving to {run_dir}", flush=True)
 
-    final_model = LipCNN(in_channels=1)
+    final_model = LipCNN(in_channels=1, pool=args.pool, dropout=args.dropout)
     final_model.apply(initialize_weights)
 
     final_history = fit_model(
