@@ -1,0 +1,11 @@
+{
+  "epochs": 20,
+  "run_name": "max3_20ep",
+  "batch_size": 32,
+  "workers": 2,
+  "lr": 0.002,
+  "weight_decay": 0.01,
+  "pool": "max3",
+  "dropout": 0.0,
+  "limit": null
+}
