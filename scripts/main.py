@@ -36,6 +36,12 @@ else:
 NUM_WORDS = 51
 CACHE = "data/cache/64x128_gray"
 
+AMP = False # set by --amp
+
+def autocast(device):
+    """bf16 mixed precision on CUDA when --amp is on; does nothing otherwise."""
+    return torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                          enabled=AMP and device.type == "cuda")
 
 # AG: conv
 class ConvBNReLU(nn.Module):
@@ -89,7 +95,7 @@ POOL_TYPES = {
 
 
 class LipCNN(nn.Module):
-    def __init__(self, in_channels=1, pool="max2", dropout=0.0):
+    def __init__(self, in_channels=1, pool="max2", dropout=0.0, channels=(8, 16, 32), gru_hidden=0):
         """Three 3D conv blocks (8, 16, 32 channels) with optional 1x2x2 spatial
         pooling after them, then global average pooling over space and over the
         real (unpadded) frames, optional dropout, and a linear layer.
@@ -98,12 +104,16 @@ class LipCNN(nn.Module):
             in_channels: 1 for the grayscale cache, 3 for an --rgb cache.
             pool: one of POOL_TYPES ("none", "max1", "max2", "avg2", "max3").
             dropout: dropout probability before the final linear layer (0 = off).
+            channels: filters in the three conv layers, e.g. (32, 64, 96).
+            gru_hidden: units per direction in a bidirectional GRU over time
+                after the CNN (0 = off, the original masked time average only).
         """
         super().__init__()
 
-        self.layer1 = ConvBNReLU(in_channels, 8, kernel_size=3, stride=1, padding=1)
-        self.layer2 = ConvBNReLU(8, 16, kernel_size=3, stride=1, padding=1)
-        self.layer3 = ConvBNReLU(16, 32, kernel_size=3, stride=1, padding=1)
+        c1, c2, c3 = channels
+        self.layer1 = ConvBNReLU(in_channels, c1, kernel_size=3, stride=1, padding=1)
+        self.layer2 = ConvBNReLU(c1, c2, kernel_size=3, stride=1, padding=1)
+        self.layer3 = ConvBNReLU(c2, c3, kernel_size=3, stride=1, padding=1)
 
         after, kind = POOL_TYPES[pool]
         Pool = nn.MaxPool3d if kind == "max" else nn.AvgPool3d
@@ -111,8 +121,14 @@ class LipCNN(nn.Module):
         self.pool1 = Pool((1, 2, 2)) if 1 in after else nn.Identity()
         self.pool2 = Pool((1, 2, 2)) if 2 in after else nn.Identity()
         self.pool3 = Pool((1, 2, 2)) if 3 in after else nn.Identity()
+
+        feat = c3
+        self.gru = None
+        if gru_hidden > 0:
+            self.gru = nn.GRU(c3, gru_hidden, batch_first=True, bidirectional=True)
+            feat = 2 * gru_hidden
         self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Linear(32, NUM_WORDS)
+        self.fc = nn.Linear(feat, NUM_WORDS)
 
     def forward(self, x, lengths):
         """Map a batch of word clips to raw class logits.
@@ -128,9 +144,21 @@ class LipCNN(nn.Module):
         x = self.pool2(self.layer2(x))
         x = self.pool3(self.layer3(x))
         # Average over height and width, then over the real frames only.
-        x = x.mean(dim=(3, 4))                                   # (B, 32, T)
+        x = x.mean(dim=(3, 4))                                   # (B, C, T)
+
+        if self.gru is not None:
+            T = x.shape[-1]
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                # Pack so the GRU skips the zero-padded frames at the end of short clips
+                packed = nn.utils.rnn.pack_padded_sequence(
+                    x.transpose(1, 2).float(), lengths.cpu().long(), 
+                    batch_first=True, enforce_sorted=False)
+                out, _ = self.gru(packed)
+                out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=T)
+            x = out.transpose(1, 2)    
+
         m = time_mask(lengths, x.shape[-1])                      # (B, T): 1 = real frame
-        x = (x * m[:, None]).sum(-1) / lengths[:, None]          # (B, 32)
+        x = (x * m[:, None]).sum(-1) / lengths[:, None]          # (B, C)
         x = self.dropout(x)
         x = self.fc(x)
         return x
@@ -177,8 +205,11 @@ def train_one_epoch(model, loader, criterion, optimizer, device, log_every=200):
         labels = labels.to(device, non_blocking=True)
         lengths = lengths.to(device, non_blocking=True)  
         optimizer.zero_grad()
-        logits = model(images, lengths)
-        loss = criterion(logits, labels)
+
+        with autocast(device):
+            logits = model(images, lengths)
+            loss = criterion(logits, labels)
+
         loss.backward()
         optimizer.step()
 
@@ -214,8 +245,9 @@ def evaluate(model, loader, criterion, device):
         labels = labels.to(device, non_blocking=True)
         lengths = lengths.to(device, non_blocking=True) 
 
-        logits = model(images, lengths)
-        loss = criterion(logits, labels)
+        with autocast(device):
+            logits = model(images, lengths)
+            loss = criterion(logits, labels)
 
         batch_size = labels.size(0)
         total_loss += loss.item() * batch_size
@@ -337,7 +369,14 @@ def main():  # changed: everything that runs is inside main(), see the bottom of
                     help="dropout before the final linear layer, e.g. 0.3")
     ap.add_argument("--limit", type=int, default=None,
                     help="use only this many train/val clips (quick test)")
+    ap.add_argument("--pad-frames", type=int, default=0,
+                help="extra context frames each side of a word (max 2 with the current cache)")
+    ap.add_argument("--channels", type=int, nargs=3, default=[8, 16, 32], help=...)
+    ap.add_argument("--gru-hidden", type=int, default=0, help=...)
+    ap.add_argument("--amp", action="store_true", help="bf16 mixed precision on CUDA")
     args = ap.parse_args()
+    global AMP
+    AMP = args.amp
 
     run_dir = Path("runs") / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -347,8 +386,8 @@ def main():  # changed: everything that runs is inside main(), see the bottom of
     generator = torch.Generator().manual_seed(SEED)  
     pin_memory = torch.cuda.is_available()
 
-    train_dataset = CachedWordClips(CACHE, "train", flip=True)   # normalized with stats.json
-    val_dataset = CachedWordClips(CACHE, "val")
+    train_dataset = CachedWordClips(CACHE, "train", flip=True, pad_frames=args.pad_frames)   # normalized with stats.json
+    val_dataset = CachedWordClips(CACHE, "val", pad_frames=args.pad_frames)
     if args.limit:
         train_dataset = Subset(train_dataset, range(min(args.limit, len(train_dataset))))
         val_dataset = Subset(val_dataset, range(min(args.limit, len(val_dataset))))
@@ -359,7 +398,8 @@ def main():  # changed: everything that runs is inside main(), see the bottom of
     print(f"device {DEVICE} | {len(train_dataset):,} train clips, {len(val_dataset):,} val clips "
           f"| {len(train_loader):,} batches per epoch | saving to {run_dir}", flush=True)
 
-    final_model = LipCNN(in_channels=1, pool=args.pool, dropout=args.dropout)
+    final_model = LipCNN(in_channels=1, pool=args.pool, dropout=args.dropout,
+                         channels=args.channels, gru_hidden=args.gru_hidden)
     final_model.apply(initialize_weights)
 
     final_history = fit_model(
