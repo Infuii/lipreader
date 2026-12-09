@@ -1,0 +1,19 @@
+{
+  "epochs": 20,
+  "run_name": "wide_gru_dropout_pad",
+  "batch_size": 32,
+  "workers": 2,
+  "lr": 0.002,
+  "weight_decay": 0.01,
+  "pool": "max3",
+  "dropout": 0.3,
+  "limit": null,
+  "pad_frames": 2,
+  "channels": [
+    16,
+    64,
+    96
+  ],
+  "gru_hidden": 128,
+  "amp": true
+}

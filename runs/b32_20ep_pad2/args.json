@@ -1,0 +1,12 @@
+{
+  "epochs": 20,
+  "run_name": "b32_20ep_pad2",
+  "batch_size": 32,
+  "workers": 2,
+  "lr": 0.002,
+  "weight_decay": 0.01,
+  "pool": "max3",
+  "dropout": 0.0,
+  "limit": null,
+  "pad_frames": 2
+}

@@ -5,7 +5,7 @@ data/cache/
 # generated check images, checkpoints, logs
 checks/
 weights/
-runs/
+#runs/
 *.pt
 __pycache__/
 .ipynb_checkpoints/
