@@ -1,0 +1,11 @@
+{
+  "epochs": 35,
+  "run_name": "final_max3_35ep",
+  "batch_size": 8,
+  "workers": 2,
+  "lr": 0.001,
+  "weight_decay": 0.01,
+  "pool": "max3",
+  "dropout": 0.0,
+  "limit": null
+}
